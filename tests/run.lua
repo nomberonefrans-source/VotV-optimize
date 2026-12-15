@@ -12,6 +12,21 @@ end
 local batching = "r.MeshDrawCommands.DynamicInstancing"
 local tasks = "tick.AllowAsyncTickDispatch"
 local budget = "r.Shadow.WholeSceneShadowCacheMb"
+local ssr = "r.SSR.Stencil"
+local hzb = "r.HZBOcclusion"
+local gpuAllowed = {
+    ["r.AllowDepthBoundsTest"] = true,
+    ["r.FogUseDepthBounds"] = true,
+    ["r.AmbientOcclusion.DepthBoundsTest"] = true,
+    ["r.Shadow.CSMDepthBoundsTest"] = true,
+    ["r.Shadow.StencilOptimization"] = true,
+    ["r.Shadow.LightViewConvexHullCull"] = true,
+    ["r.EarlyZSortMasked"] = true,
+    ["r.AllowSubPrimitiveQueries"] = true,
+    ["r.RDG.CullPasses"] = true,
+    ["r.RDG.MergeRenderPasses"] = true,
+    [ssr] = true, [hzb] = true,
+}
 
 -- Mock the public UE4SS globals used by the entry point. The frame clock
 -- advances at two known rates and never depends on the mod's measured result.
@@ -27,6 +42,7 @@ local function loadMod(overrides)
         Pawn = { IsValid = function() return s.ready end }, IsValid = valid,
         GetAddress = function() return s.address end,
     }
+    s.pc = pc
     local mode = { IsValid = valid }
     mode["Add Hint from Gamemode"] = function(self, line, kind, flag)
         assert(self == mode and kind == 0 and flag == false)
@@ -64,7 +80,7 @@ local function loadMod(overrides)
             return require(name)
         end,
         print = function(line) table.insert(s.lines, line) end,
-        Key = { F7 = 7, F8 = 8 }, ModifierKey = { CONTROL = 1 },
+        Key = { F6 = 6, F7 = 7, F8 = 8 }, ModifierKey = { CONTROL = 1 },
         FText = tostring,
         RegisterKeyBind = function(key, mods, fn)
             assert(mods[1] == 1)
@@ -95,7 +111,8 @@ local function loadMod(overrides)
     function s:advance(ms)
         local target = self.now + ms
         local function advanceTo(t)
-            self.frames = self.frames + (t - self.now) * (self.values[tasks] == 1 and 60 or 50) / 1000
+            local fps = self.fps and self.fps(self.values, self.now) or (self.values[tasks] == 1 and 60 or 50)
+            self.frames = self.frames + (t - self.now) * fps / 1000
             self.now = t
         end
         while #self.queue > 0 do
@@ -114,19 +131,24 @@ local function loadMod(overrides)
     return s
 end
 
-test("only engine scheduling, caching and draw batching are allowed", function()
+test("only approved rendering and scheduling switches are allowed", function()
     local p = Profile.new({ drawCache = true, parallelRendering = true, tickTasks = true,
         shadowCacheMB = 256 }, print)
     local seen = {}
     for _, row in ipairs(p.rows) do
         assert(not seen[row.name])
         seen[row.name] = true
-        assert(row.name:match("^r%.Parallel") or row.name:match("^r%.MeshDrawCommands%.")
-            or row.name:match("^r%.Shadow%.Cache") or row.name:match("^r%.Defer")
-            or row.name:match("^tick%.AllowAsyncTick") or row.name == budget
-            or row.name == "r.AllowCachedUniformExpressions" or row.name == "r.RHICmdUseParallelAlgorithms"
-            or row.name == "r.UseParallelGetDynamicMeshElementsTasks", row.name)
+        if row.scope ~= "base" then
+            assert(gpuAllowed[row.name] and row.target == 1, row.name)
+        else
+            assert(row.name:match("^r%.Parallel") or row.name:match("^r%.MeshDrawCommands%.")
+                or row.name:match("^r%.Shadow%.Cache") or row.name:match("^r%.Defer")
+                or row.name:match("^tick%.AllowAsyncTick") or row.name == budget
+                or row.name == "r.AllowCachedUniformExpressions" or row.name == "r.RHICmdUseParallelAlgorithms"
+                or row.name == "r.UseParallelGetDynamicMeshElementsTasks", row.name)
+        end
     end
+    for k in pairs(gpuAllowed) do assert(seen[k], k) end
     assert(seen[tasks] and seen[batching] and seen[budget])
 end)
 
@@ -255,6 +277,179 @@ test("Ctrl+F7 cancels a running trial and stays off across loads", function()
     s.load()
     s:advance(30000)
     assert(s.values[tasks] == 0 and s.values[batching] == 0 and not s:logged("FPS OFF"))
+end)
+
+test("standard enables depth and stencil work, not HZB, and restores every switch", function()
+    local s = loadMod()
+    for name in pairs(gpuAllowed) do s.values[name] = 0 end
+    s:advance(3000)
+    assert(s:logged("Base 2 | GPU 11"))
+    for name in pairs(gpuAllowed) do assert(s.values[name] == (name == hzb and 0 or 1), name) end
+    s.keys[7]()
+    for name in pairs(gpuAllowed) do assert(s.values[name] == 0, name) end
+    assert(#s.queue == 0)
+end)
+
+test("disabled rendering features stay disabled; forced HZB is never overridden", function()
+    local s = loadMod({gpuMode = "hzb"})
+    s.values["r.SSR.Quality"], s.values[ssr] = 0, 0
+    s.values["r.EarlyZPass"], s.values["r.EarlyZSortMasked"] = 0, 0
+    s.values["r.AllowOcclusionQueries"], s.values[hzb] = 0, 0
+    s.values["r.AllowSubPrimitiveQueries"] = 0
+    s:advance(3000)
+    s.keys[6]()
+    assert(#s.commands == 2 and #s.queue == 0 and s:logged("No verified GPU changes"))
+    s.values["r.AllowOcclusionQueries"], s.values[hzb] = 1, 2
+    s.keys[6]()
+    assert(s.values["r.AllowSubPrimitiveQueries"] == 1 and s:logged("GPU test 28s"))
+    s:advance(28000)
+    assert(s.values[hzb] == 2 and #s.queue == 0)
+end)
+
+-- Synthetic rates for the three GPU candidates while the original mod is ON.
+local function gpuTrial(plain, standard, hierarchical, cfg)
+    local s = loadMod(cfg)
+    s.values[ssr], s.values[hzb] = 0, 0
+    s.fps = function(v)
+        if v[tasks] ~= 1 or v[batching] ~= 1 then return 30 end
+        if v[hzb] == 1 then return hierarchical end
+        if v[ssr] == 1 then return standard end
+        return plain
+    end
+    s:advance(3000)
+    s.keys[6]()
+    assert(s:logged("GPU test 42s"))
+    return s
+end
+
+test("GPU-only tuning holds base constant, selects HZB and keeps it across loads", function()
+    local s = gpuTrial(60, 65, 72)
+    s:advance(42000)
+    assert(s:logged("GPU test FPS | off 60.0 | standard 65.0 | hzb 72.0"))
+    assert(s:logged("GPU hzb | 60.0 -> 72.0 FPS (+20.0%)") and #s.queue == 0)
+    for i = 3, #s.commands do
+        assert(not s.commands[i]:find(tasks, 1, true) and not s.commands[i]:find(batching, 1, true))
+    end
+    s.load()
+    s:advance(3000)
+    assert(s.values[hzb] == 1 and s.values[ssr] == 1)
+    s.keys[8]()
+    s:advance(28000)
+    assert(s:logged("FPS OFF 30.0 / ON 72.0") and s.values[hzb] == 1)
+    s.keys[7]()
+    assert(s.values[tasks] == 0 and s.values[ssr] == 0 and s.values[hzb] == 0)
+    s.keys[7]()
+    assert(s.values[tasks] == 1 and s.values[ssr] == 1 and s.values[hzb] == 1)
+end)
+
+test("standard wins when HZB is slower, including manual opt-in from off", function()
+    local s = gpuTrial(65, 75, 62, { gpuMode = "off" })
+    s:advance(42000)
+    assert(s:logged("GPU standard") and s.values[ssr] == 1 and s.values[hzb] == 0)
+end)
+
+test("regressions, ties and sub-2% wins revert just GPU changes", function()
+    for _, rate in ipairs({75, 100, 101}) do
+        local s = gpuTrial(100, rate, rate)
+        s:advance(42000)
+        assert(s:logged("GPU off") and s.values[tasks] == 1 and s.values[hzb] == 0 and s.values[ssr] == 0)
+        s.keys[8]()
+        s:advance(28000)
+        assert(s:logged("FPS OFF 30.0 / ON 100.0") and s.values[ssr] == 0)
+    end
+end)
+
+test("a single fast sample cannot win the GPU comparison", function()
+    local s = gpuTrial(60, 60, 60)
+    s.fps = function(v, now)
+        if v[hzb] == 1 then return now < 10000 and 120 or 55 end
+        return 60
+    end
+    s:advance(42000)
+    assert(s:logged("GPU off") and s.values[hzb] == 0)
+end)
+
+test("two distinct profiles use a shorter trial; rejected options are excluded", function()
+    for _, rejected in ipairs({ssr, hzb}) do
+        local s = loadMod()
+        s.values[ssr], s.values[hzb] = 0, 0
+        s.rejected[rejected] = true
+        s.fps = function(v) return (v[ssr] == 1 or v[hzb] == 1) and 70 or 60 end
+        s:advance(3000)
+        s.keys[6]()
+        assert(s:logged("GPU test 28s"))
+        s:advance(28000)
+        assert(s:logged("60.0 -> 70.0 FPS") and #s.queue == 0 and s.values[rejected] == 0)
+    end
+end)
+
+test("GPU trial cancellation restores the prior mode; Ctrl+F7 exits to all off", function()
+    for _, action in ipairs({"cancel", "toggle", "load", "pause", "clock"}) do
+        local s = gpuTrial(60, 75, 80, { gpuMode = "hzb" })
+        s:advance(16500)
+        assert(s.values[hzb] == 0 and s.values[ssr] == 0)
+        if action == "cancel" then s.keys[6]()
+        elseif action == "toggle" then s.keys[7]()
+        elseif action == "load" then s.restart()
+        elseif action == "pause" then s.paused = true
+        else s.brokenClock = true end
+        s:advance(40000)
+        local target = action == "toggle" and 0 or 1
+        assert(s.values[hzb] == target and s.values[ssr] == target and s.values[tasks] == target, action)
+        assert(#s.queue == 0 and not s:logged("-> 80.0 FPS"))
+    end
+end)
+
+test("foreign edits during an OFF sample abort tuning and are not overwritten", function()
+    local s = gpuTrial(60, 70, 75)
+    s:advance(16500)
+    s.values[ssr] = 2
+    s:advance(40000)
+    assert(s:logged("Settings changed") and s.values[ssr] == 2 and s.values[hzb] == 0)
+    assert(s.values[tasks] == 1 and #s.queue == 0)
+end)
+
+test("a blocked HZB restore is reported and retried after loading", function()
+    local s = gpuTrial(60, 65, 70)
+    s.rejected[hzb] = true
+    s:advance(42000)
+    assert(s:logged("Switch failed") and s:logged("Check UE4SS.log") and not s:logged("GPU test FPS"))
+    s.rejected[hzb] = false
+    s.restart()
+    s:advance(3000)
+    assert(s.values[hzb] == 0 and s.values[ssr] == 1 and s.values[tasks] == 1)
+end)
+
+local function withCamera()
+    local s = loadMod()
+    s.values[ssr], s.values[hzb] = 0, 0
+    local pose = { X = 0, Y = 0, Z = 180, Pitch = 0, Yaw = 179 }
+    s.pc.PlayerCameraManager = {
+        IsValid = function() return true end,
+        GetCameraLocation = function() return pose end,
+        GetCameraRotation = function() return pose end,
+    }
+    s:advance(3000)
+    s.keys[6]()
+    return s, pose
+end
+
+test("a changed viewpoint aborts tuning and restores the pre-test mode", function()
+    for field, value in pairs({ X = 51, Pitch = 10, Yaw = 160 }) do
+        local s, pose = withCamera()
+        s:advance(16500)
+        pose[field] = value
+        s:advance(30000)
+        assert(s:logged("Camera moved") and not s:logged("GPU test FPS"))
+        assert(s.values[ssr] == 1 and s.values[hzb] == 0)
+    end
+end)
+
+test("idle motion across the yaw wraparound does not cancel tuning", function()
+    local s, pose = withCamera()
+    pose.Yaw, pose.Z = -179, 182
+    s:advance(42000)
+    assert(s:logged("GPU test FPS") and not s:logged("Camera moved"))
 end)
 
 print(("%d tests passed"):format(count))

@@ -1,5 +1,6 @@
 local config = require("VotVOptimizeConfig")
 local Profile = require("VotVOptimizeProfile")
+local Trial = require("VotVOptimizeTrial")
 
 local function log(message)
     print("[VotVOptimize] " .. message .. "\n")
@@ -7,6 +8,8 @@ end
 
 local profile = Profile.new(config, log)
 local enabled = config.autoEnable
+local gpuMode = config.gpuMode
+if gpuMode ~= "off" and gpuMode ~= "hzb" then gpuMode = "standard" end
 local initialized = false
 local trial
 local loadId = 0
@@ -37,16 +40,16 @@ local function notify(ctx, message)
 end
 
 local function apply(ctx)
-    local count, pending = profile:set(ctx, enabled)
+    local state = profile:set(ctx, enabled, gpuMode)
     initialized = true
-    if pending > 0 or (not enabled and count > 0) then
+    if state.pending > 0 or (not enabled and state.total > 0) then
         notify(ctx, "Incomplete switch. Check UE4SS.log")
     elseif not enabled then
         notify(ctx, "OFF")
-    elseif count == 0 then
+    elseif state.total == 0 then
         notify(ctx, "No changes. Already enabled or unavailable")
     else
-        notify(ctx, ("ON | %d settings"):format(count))
+        notify(ctx, ("ON | Base %d | GPU %d"):format(state.base, state.gpu + state.hzb))
     end
 end
 
@@ -91,15 +94,20 @@ local function onLoad()
     later(3000, function() ready(1) end)
 end
 
--- Two runs per setting in a symmetric order reduce bias from a gradual change
--- in scene cost. Allow two seconds to settle before each five-second sample.
-local order = { true, false, false, true }
-
-local function finish(ctx, message)
+local function finish(ctx, message, winner)
+    local run = trial
     trial = nil
     if ctx then
-        local count, pending = profile:set(ctx, enabled)
-        if pending > 0 or (enabled and count == 0) then
+        if winner then
+            local state = profile:set(ctx, enabled, winner.mode)
+            if run:matches(state, winner) then
+                gpuMode = winner.mode
+                return notify(ctx, message)
+            end
+            message = "Could not apply GPU result, restoring previous mode"
+        end
+        local state = profile:set(ctx, enabled, gpuMode)
+        if state.pending > 0 or (enabled and state.total == 0) then
             message = message .. " | Check UE4SS.log"
         end
     elseif enabled then
@@ -109,6 +117,37 @@ local function finish(ctx, message)
     notify(ctx, message)
 end
 
+local function switch(ctx, run, sample)
+    local state = profile:set(ctx, sample.enabled, sample.mode)
+    return run:matches(state, sample)
+end
+
+-- Snapshot numbers only. Some VotV builds do not expose a camera manager.
+local function cameraView(pc)
+    local ok, view = pcall(function()
+        local camera = pc.PlayerCameraManager
+        if not valid(camera) then return end
+        local location = camera:GetCameraLocation()
+        local x, y, z = location.X, location.Y, location.Z
+        local rotation = camera:GetCameraRotation()
+        local yaw, pitch = rotation.Yaw, rotation.Pitch
+        if x and y and z and yaw and pitch then
+            return { x = x, y = y, z = z, yaw = yaw, pitch = pitch }
+        end
+    end)
+    if ok then return view end
+end
+
+local function changedView(start, pc)
+    if not start then return false end
+    local now = cameraView(pc)
+    if not now then return true end
+    local distance2 = (now.x - start.x)^2 + (now.y - start.y)^2 + (now.z - start.z)^2
+    local yaw = (now.yaw - start.yaw + 180) % 360 - 180
+    local pitch = (now.pitch - start.pitch + 180) % 360 - 180
+    return distance2 > 50^2 or math.abs(yaw) > 8 or math.abs(pitch) > 8
+end
+
 local function step(run, index, measuring)
     if trial ~= run then return end
     local ctx = context()
@@ -116,10 +155,12 @@ local function step(run, index, measuring)
         finish(ctx, "Comparison cancelled (pause or level change)")
         return
     end
-
-    local on = order[index]
-    local count, pending = profile:set(ctx, on)
-    if pending ~= 0 or count ~= (on and run.count or 0) then
+    if changedView(run.view, ctx.pc) then
+        finish(ctx, "Camera moved, comparison cancelled")
+        return
+    end
+    local sample = run.order[index]
+    if not switch(ctx, run, sample) then
         finish(ctx, "Settings changed, comparison cancelled")
         return
     end
@@ -136,27 +177,23 @@ local function step(run, index, measuring)
         finish(ctx, "Invalid timing, comparison cancelled")
         return
     end
-    local sample = run[on]
-    sample.frames = sample.frames + drawn
-    sample.seconds = sample.seconds + elapsed
-    log(("Sample %d %s %.1f FPS"):format(index, on and "ON" or "OFF", drawn / elapsed))
+    run:record(index, drawn, elapsed)
+    log(("Sample %d %s %.1f FPS"):format(index, sample.label, drawn / elapsed))
 
-    if index < #order then
-        local nextOn = order[index + 1]
-        local active, unverified = profile:set(ctx, nextOn)
-        if unverified ~= 0 or active ~= (nextOn and run.count or 0) then
+    local nextSample = run.order[index + 1]
+    if nextSample then
+        if not switch(ctx, run, nextSample) then
             finish(ctx, "Switch failed, comparison cancelled")
             return
         end
         later(2000, function() step(run, index + 1, false) end)
     else
-        local offFPS = run[false].frames / run[false].seconds
-        local onFPS = run[true].frames / run[true].seconds
-        finish(ctx, ("FPS OFF %.1f / ON %.1f (%+.1f%%)"):format(offFPS, onFPS, 100 * (onFPS / offFPS - 1)))
+        if run.tuning then log(run:summary()) end
+        finish(ctx, run:result())
     end
 end
 
-local function compare()
+local function compare(tuning)
     local ctx = context()
     if trial then
         finish(ctx, "Comparison cancelled")
@@ -166,22 +203,22 @@ local function compare()
         notify(ctx, "Enable with Ctrl+F7 and unpause first")
         return
     end
-    local count, pending = profile:set(ctx, true)
-    initialized = true
-    if count == 0 or pending > 0 then
-        notify(ctx, "No verified profile to compare")
-        return
-    end
-    -- Check that both counters exist before scheduling any switches.
+    -- Probe counters before any temporary profile change.
     assert(type(ctx.system:GetFrameCount()) == "number", "Frame counter unavailable")
     assert(type(ctx.game:GetRealTimeSeconds(ctx.pc)) == "number", "Game clock unavailable")
-    local run = {
-        player = ctx.pc:GetAddress(), count = count,
-        [true] = { frames = 0, seconds = 0 },
-        [false] = { frames = 0, seconds = 0 },
-    }
+    local player = ctx.pc:GetAddress()
+    local initial = profile:set(ctx, true, tuning and "hzb" or gpuMode)
+    initialized = true
+    local run = Trial.new(tuning, gpuMode, initial)
+    if not run then
+        finish(ctx, tuning and "No verified GPU changes to compare" or "No verified profile to compare")
+        return
+    end
     trial = run
-    notify(ctx, "FPS test 28s | Keep still | Ctrl+F8 to cancel")
+    run.player = player
+    run.view = cameraView(ctx.pc)
+    local label = tuning and "GPU test" or "FPS test"
+    notify(ctx, ("%s %ds | Keep still | Ctrl+%s to cancel"):format(label, #run.order * 7, tuning and "F6" or "F8"))
     later(2000, function() step(run, 1, false) end)
 end
 
@@ -200,11 +237,12 @@ local function bind(key, callback)
 end
 
 if Key and ModifierKey then
+    bind(Key.F6, function() compare(true) end)
     bind(Key.F7, toggle)
-    bind(Key.F8, compare)
+    bind(Key.F8, function() compare(false) end)
 end
 local gameHook = pcall(RegisterInitGameStatePostHook, onLoad)
 local playerHook = pcall(RegisterHook, "/Script/Engine.PlayerController:ClientRestart", onLoad)
 if not gameHook and not playerHook then log("No load hooks available. Use Ctrl+F7 after loading") end
 onLoad()
-log("Loaded | Ctrl+F7 toggle | Ctrl+F8 FPS test")
+log("Loaded | Ctrl+F6 GPU test | Ctrl+F7 toggle | Ctrl+F8 FPS test")
