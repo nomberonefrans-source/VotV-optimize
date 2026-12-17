@@ -30,7 +30,7 @@ local gpuAllowed = {
 
 -- Mock the public UE4SS globals used by the entry point. The frame clock
 -- advances at two known rates and never depends on the mod's measured result.
-local function loadMod(overrides)
+local function loadMod(overrides, scene)
     local s = {
         now = 0, frames = 0, queue = {}, keys = {}, lines = {}, hints = {},
         values = { [batching] = 0, [tasks] = 0, [budget] = 150 },
@@ -43,6 +43,11 @@ local function loadMod(overrides)
         GetAddress = function() return s.address end,
     }
     s.pc = pc
+    if scene then
+        pc.GetWorld = function() return scene.world end
+        pc.GetFullName = function() return "PlayerController " .. scene.controller end
+        scene.objects[scene.controller] = pc
+    end
     local mode = { IsValid = valid }
     mode["Add Hint from Gamemode"] = function(self, line, kind, flag)
         assert(self == mode and kind == 0 and flag == false)
@@ -80,7 +85,7 @@ local function loadMod(overrides)
             return require(name)
         end,
         print = function(line) table.insert(s.lines, line) end,
-        Key = { F6 = 6, F7 = 7, F8 = 8 }, ModifierKey = { CONTROL = 1 },
+        Key = { F5 = 5, F6 = 6, F7 = 7, F8 = 8 }, ModifierKey = { CONTROL = 1 },
         FText = tostring,
         RegisterKeyBind = function(key, mods, fn)
             assert(mods[1] == 1)
@@ -92,8 +97,17 @@ local function loadMod(overrides)
             s.restart = fn
         end,
         FindFirstOf = function(name) assert(thread and name == "PlayerController") return pc end,
+        FindAllOf = scene and function(name)
+            assert(thread)
+            scene.scans = scene.scans + 1
+            return scene.families[name]
+        end,
         StaticFindObject = function(name)
             assert(thread)
+            if scene and name:find(":PersistentLevel.", 1, true) then
+                scene.lookups = scene.lookups + 1
+                return scene.objects[name]
+            end
             if name == "/Script/Engine.Default__GameplayStatics" then return game end
             assert(name == "/Script/Engine.Default__KismetSystemLibrary")
             return system
@@ -452,4 +466,5 @@ test("idle motion across the yaw wraparound does not cancel tuning", function()
     assert(s:logged("GPU test FPS") and not s:logged("Camera moved"))
 end)
 
+assert(loadfile("tests/props.lua"))(test, loadMod)
 print(("%d tests passed"):format(count))

@@ -3,22 +3,28 @@
 local Trial = {}
 Trial.__index = Trial
 
-function Trial.new(tuning, mode, initial)
+function Trial.new(tuning, mode, initial, propsOnly)
     if initial.pending > 0 then return end
     local self = setmetatable({ tuning = tuning, initial = initial, order = {}, samples = {} }, Trial)
-    local function add(label, enabled, gpuMode)
-        local sample = { label = label, enabled = enabled, mode = gpuMode, frames = 0, seconds = 0 }
+    self.propsOnly = propsOnly
+    local function add(label, enabled, gpuMode, propsOn)
+        local sample = { label = label, enabled = enabled, mode = gpuMode, frames = 0, seconds = 0,
+            propsOn = propsOn ~= false and enabled }
         self.samples[label] = sample
         table.insert(self.order, sample)
     end
-    if tuning then
+    if propsOnly then
+        if initial.props == 0 then return end
+        add("ON", true, mode)
+        add("OFF", true, mode, false)
+    elseif tuning then
         -- 'off' only removes the new GPU changes. The base mod stays on.
         if initial.hzb > 0 then add("hzb", true, "hzb") end
         if initial.gpu > 0 then add("standard", true, "standard") end
         if #self.order == 0 then return end
         add("off", true, "off")
     else
-        if initial.total == 0 then return end
+        if initial.total == 0 and (initial.props or 0) == 0 then return end
         add("ON", true, mode)
         add("OFF", false, mode)
     end
@@ -62,7 +68,8 @@ function Trial:result()
     local s = self.samples
     if not self.tuning then
         local off, on = s.OFF.fps, s.ON.fps
-        return ("FPS OFF %.1f / ON %.1f (%+.1f%%)"):format(off, on, 100 * (on / off - 1))
+        local label = self.propsOnly and ("Props %d | "):format(self.initial.props) or ""
+        return label .. ("FPS OFF %.1f / ON %.1f (%+.1f%%)"):format(off, on, 100 * (on / off - 1))
     end
     local best = s.off
     if faster(s.standard, best) then best = s.standard end
