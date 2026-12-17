@@ -14,7 +14,17 @@ local tasks = "tick.AllowAsyncTickDispatch"
 local budget = "r.Shadow.WholeSceneShadowCacheMb"
 local ssr = "r.SSR.Stencil"
 local hzb = "r.HZBOcclusion"
+local parallelAllowed = {
+    ["a.ParallelAnimEvaluation"] = true, ["a.ParallelAnimInterpolation"] = true,
+    ["a.ParallelAnimUpdate"] = true, ["a.ParallelBlendPhysics"] = true,
+    ["FX.AllowAsyncTick"] = true, ["fx.Niagara.SystemSimulation.ConcurrentGPUTickInit"] = true,
+    ["r.AsyncCreateLightPrimitiveInteractions"] = true, ["r.AsyncPipelineCompile"] = true,
+    ["r.Cache.UpdatePrimsTaskEnabled"] = true, ["r.OcclusionCullParallelPrimFetch"] = true,
+}
 local gpuAllowed = {
+    ["r.Shadow.UseOctreeForCulling"] = true, ["r.AlsoUseSphereForFrustumCull"] = true,
+    ["r.RDG.AsyncCompute"] = true, ["r.TiledDeferredShading"] = true,
+    ["r.EnableAsyncComputeTranslucencyLightingVolumeClear"] = true,
     ["r.AllowDepthBoundsTest"] = true,
     ["r.FogUseDepthBounds"] = true,
     ["r.AmbientOcclusion.DepthBoundsTest"] = true,
@@ -33,7 +43,7 @@ local gpuAllowed = {
 local function loadMod(overrides, scene)
     local s = {
         now = 0, frames = 0, queue = {}, keys = {}, lines = {}, hints = {},
-        values = { [batching] = 0, [tasks] = 0, [budget] = 150 },
+        values = { [batching] = 0, [tasks] = 0, [budget] = 150, ["t.MaxFPS"] = 0, ["r.VSync"] = 0 },
         commands = {}, rejected = {}, ready = true, address = 42,
     }
     local thread = false
@@ -54,6 +64,11 @@ local function loadMod(overrides, scene)
         table.insert(s.hints, line)
     end
     local system = { IsValid = valid }
+    function system:GetConsoleVariableFloatValue(name)
+        assert(thread and name == "t.MaxFPS")
+        if s.noFloat then error("Float getter unavailable") end
+        return s.values[name]
+    end
     function system:GetConsoleVariableIntValue(name)
         assert(thread)
         if s.readError == name then error("Missing getter") end
@@ -85,7 +100,7 @@ local function loadMod(overrides, scene)
             return require(name)
         end,
         print = function(line) table.insert(s.lines, line) end,
-        Key = { F5 = 5, F6 = 6, F7 = 7, F8 = 8 }, ModifierKey = { CONTROL = 1 },
+        Key = { F3 = 3, F5 = 5, F6 = 6, F7 = 7, F8 = 8 }, ModifierKey = { CONTROL = 1 },
         FText = tostring,
         RegisterKeyBind = function(key, mods, fn)
             assert(mods[1] == 1)
@@ -147,22 +162,28 @@ end
 
 test("only approved rendering and scheduling switches are allowed", function()
     local p = Profile.new({ drawCache = true, parallelRendering = true, tickTasks = true,
-        shadowCacheMB = 256 }, print)
+        parallelSystems = true, shadowCacheMB = 256 }, print)
     local seen = {}
     for _, row in ipairs(p.rows) do
         assert(not seen[row.name])
         seen[row.name] = true
-        if row.scope ~= "base" then
+        if row.name == "r.TiledDeferredShading.MinimumCount" then
+            assert(row.lower and row.target == 24)
+        elseif row.scope ~= "base" then
             assert(gpuAllowed[row.name] and row.target == 1, row.name)
+        elseif row.group == "parallelSystems" then
+            assert(parallelAllowed[row.name] and row.target == 1)
         else
             assert(row.name:match("^r%.Parallel") or row.name:match("^r%.MeshDrawCommands%.")
                 or row.name:match("^r%.Shadow%.Cache") or row.name:match("^r%.Defer")
                 or row.name:match("^tick%.AllowAsyncTick") or row.name == budget
                 or row.name == "r.AllowCachedUniformExpressions" or row.name == "r.RHICmdUseParallelAlgorithms"
+                or row.name == "r.RHICmdBalanceParallelLists" or row.name == "r.RHICmdMergeSmallDeferredContexts"
                 or row.name == "r.UseParallelGetDynamicMeshElementsTasks", row.name)
         end
     end
     for k in pairs(gpuAllowed) do assert(seen[k], k) end
+    for k in pairs(parallelAllowed) do assert(seen[k], k) end
     assert(seen[tasks] and seen[batching] and seen[budget])
 end)
 
@@ -297,7 +318,7 @@ test("standard enables depth and stencil work, not HZB, and restores every switc
     local s = loadMod()
     for name in pairs(gpuAllowed) do s.values[name] = 0 end
     s:advance(3000)
-    assert(s:logged("Base 2 | GPU 11"))
+    assert(s:logged("Base 2 | GPU 16"))
     for name in pairs(gpuAllowed) do assert(s.values[name] == (name == hzb and 0 or 1), name) end
     s.keys[7]()
     for name in pairs(gpuAllowed) do assert(s.values[name] == 0, name) end
@@ -466,5 +487,6 @@ test("idle motion across the yaw wraparound does not cancel tuning", function()
     assert(s:logged("GPU test FPS") and not s:logged("Camera moved"))
 end)
 
-assert(loadfile("tests/props.lua"))(test, loadMod)
+local scene = assert(loadfile("tests/props.lua"))(test, loadMod)
+assert(loadfile("tests/components.lua"))(test, loadMod, scene, parallelAllowed)
 print(("%d tests passed"):format(count))

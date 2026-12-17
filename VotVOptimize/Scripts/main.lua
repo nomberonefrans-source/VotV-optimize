@@ -1,14 +1,14 @@
 local config = require("VotVOptimizeConfig")
 local Profile = require("VotVOptimizeProfile")
 local Trial = require("VotVOptimizeTrial")
-local Props = require("VotVOptimizeProps")
+local World = require("VotVOptimizeWorld")
 
 local function log(message)
     print("[VotVOptimize] " .. message .. "\n")
 end
 
 local profile = Profile.new(config, log)
-local props = Props.new(config, log, FindAllOf, StaticFindObject)
+local world = World.new(config, log, FindAllOf, StaticFindObject)
 local enabled = config.autoEnable
 local gpuMode = config.gpuMode
 if gpuMode ~= "off" and gpuMode ~= "hzb" then gpuMode = "standard" end
@@ -48,17 +48,17 @@ end
 
 local function apply(ctx)
     local state = profile:set(ctx, enabled, gpuMode)
-    local ok, started = pcall(props.start, props, ctx, enabled, later, comparing)
-    if not ok then log("Prop startup failed: " .. tostring(started)) end
+    local ok, started = pcall(world.start, world, ctx, enabled, later, comparing)
+    if not ok then log("World startup failed: " .. tostring(started)) end
     initialized = true
     if not ok or not started or state.pending > 0 or (not enabled and state.total > 0) then
         notify(ctx, "Incomplete switch. Check UE4SS.log")
     elseif not enabled then
         notify(ctx, "OFF")
-    elseif state.total == 0 and not props.on then
+    elseif state.total == 0 and not world.on then
         notify(ctx, "No changes. Already enabled or unavailable")
     else
-        local hint = props.on and " | Ctrl+F5 props" or ""
+        local hint = " | Ctrl+F3 status | Ctrl+F8 FPS"
         notify(ctx, ("ON | Base %d | GPU %d"):format(state.base, state.gpu + state.hzb) .. hint)
     end
 end
@@ -85,7 +85,7 @@ end
 
 local function onLoad()
     loadId = loadId + 1
-    props:suspend()
+    world:suspend()
     local id = loadId
     if trial then
         trial = nil
@@ -109,8 +109,8 @@ local function finish(ctx, message, winner)
     local run = trial
     trial = nil
     if ctx then
-        if props.supported and not props.on and enabled then
-            if props:bind(ctx) then props:set(true) end
+        if world.supported and enabled and (not world.on or not world.propsOn) then
+            if world:bind(ctx) then world:set(true) end
         end
         if winner then
             local state = profile:set(ctx, enabled, winner.mode)
@@ -121,7 +121,7 @@ local function finish(ctx, message, winner)
             message = "Could not apply GPU result, restoring previous mode"
         end
         local state = profile:set(ctx, enabled, gpuMode)
-        if state.pending > 0 or (enabled and state.total == 0 and props:count() == 0) then
+        if state.pending > 0 or (enabled and state.total == 0 and world:count() == 0) then
             message = message .. " | Check UE4SS.log"
         end
     elseif enabled then
@@ -132,11 +132,14 @@ local function finish(ctx, message, winner)
 end
 
 local function switch(ctx, run, sample)
-    if props.supported and sample.propsOn ~= props.on then
-        if not props:set(sample.propsOn) then return false end
+    if world.supported and (sample.enabled ~= world.on or sample.propsOn ~= world.propsOn) then
+        if not world:set(sample.enabled, sample.propsOn) then return false end
     end
-    if run.propsOnly and sample.propsOn and props:count() == 0 then return false end
+    if run.propsOnly and sample.propsOn and world:count("Props") == 0 then return false end
     local state = profile:set(ctx, sample.enabled, sample.mode)
+    -- A world-only comparison loses its reference if the last eligible
+    -- component disappears or becomes visible during the OFF samples.
+    if not run.tuning and sample.enabled and state.total == 0 and world:count() == 0 then return false end
     return run:matches(state, sample)
 end
 
@@ -225,22 +228,24 @@ local function compare(tuning, propsOnly)
     assert(type(ctx.system:GetFrameCount()) == "number", "Frame counter unavailable")
     assert(type(ctx.game:GetRealTimeSeconds(ctx.pc)) == "number", "Game clock unavailable")
     local player = ctx.pc:GetAddress()
-    if propsOnly and not props.supported then
+    if propsOnly and (not world.supported or not world.props) then
         return notify(ctx, "Idle props disabled or UE4SS API unavailable")
     end
-    if props.supported then
-        if not props.on or not initialized then props:start(ctx, true, later, comparing) end
-        if not tuning and (propsOnly or not props.ready) and props.on then
-            props:scan()
-            props:set(true)
+    if world.supported then
+        if not world.on or not initialized then world:start(ctx, true, later, comparing) end
+        if not tuning and world.on then
+            world:scan()
+            world:set(true)
         end
     end
     local initial = profile:set(ctx, true, tuning and "hzb" or gpuMode)
-    initial.props = props:count()
+    initial.props = world:count("Props")
+    initial.world = world:count()
     initialized = true
     if propsOnly and initial.props == 0 then
-        return notify(ctx, props:report() .. " | No idle props to compare")
+        return notify(ctx, world:report(true) .. " | No idle props to compare")
     end
+    if not tuning and not propsOnly then log(profile:report(ctx) .. " | " .. world:report()) end
     local run = Trial.new(tuning, gpuMode, initial, propsOnly)
     if not run then
         finish(ctx, tuning and "No verified GPU changes to compare" or "No verified profile to compare")
@@ -249,10 +254,23 @@ local function compare(tuning, propsOnly)
     trial = run
     run.player = player
     run.view = cameraView(ctx.pc)
-    local label = propsOnly and props:report() or (tuning and "GPU test" or "FPS test")
+    local label = propsOnly and world:report(true) or (tuning and "GPU test" or "FPS test")
     local key = propsOnly and "F5" or (tuning and "F6" or "F8")
     notify(ctx, ("%s %ds | Keep still | Ctrl+%s to cancel"):format(label, #run.order * 7, key))
     later(2000, function() step(run, 1, false) end)
+end
+
+local function status()
+    local ctx = context()
+    if not ctx then return log("Load a save first") end
+    if trial then return log("Status deferred until the test finishes") end
+    if not enabled then return notify(ctx, "OFF | Ctrl+F7 to enable") end
+    if not initialized then apply(ctx) end
+    if world.on then
+        world:scan()
+        world:set(true)
+    end
+    notify(ctx, profile:report(ctx) .. " | " .. world:report())
 end
 
 local function toggle()
@@ -270,6 +288,7 @@ local function bind(key, callback)
 end
 
 if Key and ModifierKey then
+    bind(Key.F3, status)
     bind(Key.F5, function() compare(false, true) end)
     bind(Key.F6, function() compare(true) end)
     bind(Key.F7, toggle)
@@ -279,4 +298,4 @@ local gameHook = pcall(RegisterInitGameStatePostHook, onLoad)
 local playerHook = pcall(RegisterHook, "/Script/Engine.PlayerController:ClientRestart", onLoad)
 if not gameHook and not playerHook then log("No load hooks available. Use Ctrl+F7 after loading") end
 onLoad()
-log("Loaded | Ctrl+F5 props | Ctrl+F6 GPU | Ctrl+F7 toggle | Ctrl+F8 FPS")
+log("Loaded | Ctrl+F3 status | Ctrl+F5 props | Ctrl+F6 GPU | Ctrl+F7 toggle | Ctrl+F8 FPS")

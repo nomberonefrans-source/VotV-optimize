@@ -24,7 +24,7 @@ function Trial.new(tuning, mode, initial, propsOnly)
         if #self.order == 0 then return end
         add("off", true, "off")
     else
-        if initial.total == 0 and (initial.props or 0) == 0 then return end
+        if initial.total == 0 and (initial.world or 0) == 0 then return end
         add("ON", true, mode)
         add("OFF", false, mode)
     end

@@ -128,7 +128,8 @@ test("no eligible objects, opt-out and unsupported API do not report a fake spee
     s:advance(3000)
     s.keys[5]()
     assert(s:logged("No idle props to compare") and not s:logged("FPS OFF"))
-    local disabled = loadMod({idleProps = false}, scene())
+    local disabled = loadMod({idleProps = false, backgroundAnimations = false,
+        backgroundWidgets = false, backgroundParticles = false}, scene())
     disabled:advance(10000)
     disabled.keys[5]()
     assert(disabled:logged("Idle props disabled") and #disabled.queue == 0)
@@ -157,7 +158,7 @@ test("bounded batches, no duplicate loops after loads, rediscovery preserves the
     local map = scene()
     local first = map:add()
     for _ = 2, 1000 do map:add() end
-    local s = loadMod(nil, map)
+    local s = loadMod({backgroundAnimations = false, backgroundWidgets = false, backgroundParticles = false}, map)
     s.load()
     s.restart()
     s:advance(9000)
@@ -226,7 +227,7 @@ test("losing the pawn restores intervals and new worlds have independent state",
     local map = scene()
     local obj = map:add()
     local s = loadMod(nil, map)
-    s:advance(9500)
+    s:advance(11000)
     s.ready = false
     s:advance(300)
     assert(obj.interval == 0)
@@ -240,3 +241,5 @@ test("losing the pawn restores intervals and new worlds have independent state",
     s.keys[7]()
     assert(fresh.writes == 2 and obj.writes == 3)
 end)
+
+return scene
